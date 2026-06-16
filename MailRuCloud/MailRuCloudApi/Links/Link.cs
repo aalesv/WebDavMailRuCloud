@@ -52,6 +52,8 @@ public class Link : IEntry
 
     public bool IsResolved { get; set; }
 
+    public bool IsShared { get; set; } = false;
+
     /// <summary>
     /// Filesystem full path from root
     /// </summary>

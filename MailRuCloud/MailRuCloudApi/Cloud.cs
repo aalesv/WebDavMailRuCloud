@@ -333,6 +333,7 @@ public partial class Cloud : IDisposable
             return null;
         }
 
+        Logger.Debug($"{cloudResult.FullPath} is {(cloudResult.IsShared ? "shared" : "regular")}");
 
         //if (itemType == ItemType.Unknown)
         //    itemType = cloudResult is Folder

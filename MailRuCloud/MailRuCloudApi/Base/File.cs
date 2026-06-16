@@ -179,6 +179,8 @@ public class File : IEntry
     public bool IsFile => true;
     public FilenameServiceInfo ServiceInfo { get; protected set; }
 
+    public bool IsShared { get; set; } = false;
+
     //TODO : refact, bad design
     public void SetName(string destinationName)
     {
