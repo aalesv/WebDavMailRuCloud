@@ -1,6 +1,7 @@
 ﻿using System;
 using System.Collections.Concurrent;
 using System.Collections.Generic;
+using System.Data;
 using System.IO;
 using System.Linq;
 using System.Net;
@@ -53,6 +54,31 @@ public partial class Cloud : IDisposable
     public Credentials Credentials { get; }
     public AccountInfoResult AccountInfo { get; private set; } = null;
 
+    private TimeSpan GetCacheEntryDefaultExpirePeriod(IEntry entry)
+    {
+        TimeSpan res = TimeSpan.FromSeconds(1);
+        if (entry is not null)
+        {
+            res = entry.IsShared ?
+                    TimeSpan.FromSeconds(Settings.CacheListingSharedSec)
+                  : TimeSpan.FromSeconds(Settings.CacheListingSec);
+        }
+        else
+        {
+            Logger.Debug($"{System.Reflection.MethodBase.GetCurrentMethod().Name}: entry is null");
+        }
+        return res;
+    }
+
+    private TimeSpan GetCacheEntryDefaultExpirePeriod(string path)
+    {
+        var res = _entryCache.Get(path).Item1;
+        if (res is null)
+        {
+            Logger.Debug($"{System.Reflection.MethodBase.GetCurrentMethod().Name}: {path} not in cache");
+        }
+        return GetCacheEntryDefaultExpirePeriod(res);
+    }
 
     /// <summary>
     /// Initializes a new instance of the <see cref="Cloud" /> class.
@@ -152,7 +178,6 @@ public partial class Cloud : IDisposable
         }
 
         _entryCache = new EntryCache(
-            TimeSpan.FromSeconds(settings.CacheListingSec),
             RequestRepo.DetectOutsideChanges,
             settings.DetectActivityInterval
             );
@@ -302,7 +327,7 @@ public partial class Cloud : IDisposable
         if (ulink is { IsBad: true })
         {
             var res = ulink.ToBadEntry();
-            _entryCache.Add(res);
+            _entryCache.Add(res, GetCacheEntryDefaultExpirePeriod(res));
             return res;
         }
 
@@ -328,12 +353,18 @@ public partial class Cloud : IDisposable
             {
                 Logger.Debug("Папка была удалена, делается чистка кеша");
             }
-            _entryCache.OnRemoveTree(timestamp, remotePath.Path, null);
+            _entryCache.OnRemoveTree(timestamp,
+                                     remotePath.Path,
+                                     null,
+                                     GetCacheEntryDefaultExpirePeriod(WebDavPath.Parent(remotePath.Path)));
 
             return null;
         }
 
-        Logger.Debug($"{cloudResult.FullPath} is {(cloudResult.IsShared ? "shared" : "regular")}");
+        if (cloudResult is not null)
+        {
+            Logger.Debug($"{cloudResult.FullPath} is {(cloudResult.IsShared ? "shared" : "regular")}");
+        }
 
         //if (itemType == ItemType.Unknown)
         //    itemType = cloudResult is Folder
@@ -351,7 +382,7 @@ public partial class Cloud : IDisposable
         //if (Settings.CacheListingSec > 0)
         //    CacheAddEntry(cloudResult);
 
-        _entryCache.Add(cloudResult);
+        _entryCache.Add(cloudResult, GetCacheEntryDefaultExpirePeriod(cloudResult));
 
 
         /*
@@ -363,7 +394,7 @@ public partial class Cloud : IDisposable
          * что она есть в кеше.
          */
         string parentPath = WebDavPath.Parent(path);
-        if (parentPath != path && _entryCache.IsCacheEnabled)
+        if (parentPath != path)
         {
             // Здесь не ожидается результата работы, задача отработает в фоне и заполнит кеш.
             // Обращение к серверу делается после чтения с сервера результата текущего обращения,
@@ -681,9 +712,14 @@ public partial class Cloud : IDisposable
 
             // OnRemove делать до OnCreate
             _entryCache.OnRemoveTree(timestampBeforeOperation,
-                folder.FullPath, GetItemAsync(folder.FullPath, fastGetFromCloud: true));
+                                     folder.FullPath,
+                                     GetItemAsync(folder.FullPath, fastGetFromCloud: true),
+                                     GetCacheEntryDefaultExpirePeriod(WebDavPath.Parent(folder.FullPath)));
             _entryCache.OnCreate(timestampBeforeOperation,
-                destinationPath, GetItemAsync(destinationPath, fastGetFromCloud: true), folder.FullPath);
+                                 destinationPath,
+                                 GetItemAsync(destinationPath, fastGetFromCloud: true),
+                                 folder.FullPath,
+                                 GetCacheEntryDefaultExpirePeriod(destinationPath));
         }
         finally
         {
@@ -908,9 +944,14 @@ public partial class Cloud : IDisposable
 
                 // OnRemove делать до OnCreate
                 _entryCache.OnRemoveTree(timestampBeforeOperation,
-                    fullPath, GetItemAsync(fullPath, fastGetFromCloud: true));
+                                         fullPath,
+                                         GetItemAsync(fullPath, fastGetFromCloud: true),
+                                         GetCacheEntryDefaultExpirePeriod(WebDavPath.Parent(fullPath)));
                 _entryCache.OnCreate(timestampBeforeOperation,
-                    newNamePath, GetItemAsync(newNamePath, fastGetFromCloud: true), fullPath);
+                                     newNamePath,
+                                     GetItemAsync(newNamePath, fastGetFromCloud: true),
+                                     fullPath,
+                                     GetCacheEntryDefaultExpirePeriod(WebDavPath.Parent(newNamePath)));
 
                 return data.IsSuccess;
             }
@@ -996,9 +1037,14 @@ public partial class Cloud : IDisposable
 
             // OnRemove делать до OnCreate
             _entryCache.OnRemoveTree(timestampBeforeOperation,
-                folder.FullPath, GetItemAsync(folder.FullPath, fastGetFromCloud: true));
+                                     folder.FullPath,
+                                     GetItemAsync(folder.FullPath, fastGetFromCloud: true),
+                                     GetCacheEntryDefaultExpirePeriod(WebDavPath.Parent(folder.FullPath)));
             _entryCache.OnCreate(timestampBeforeOperation,
-                destinationPath, GetItemAsync(destinationPath, fastGetFromCloud: true), folder.FullPath);
+                                 destinationPath,
+                                 GetItemAsync(destinationPath, fastGetFromCloud: true),
+                                 folder.FullPath,
+                                 GetCacheEntryDefaultExpirePeriod(WebDavPath.Parent(destinationPath)));
         }
         finally
         {
@@ -1068,9 +1114,14 @@ public partial class Cloud : IDisposable
 
                     // OnRemove делать до OnCreate
                     _entryCache.OnRemoveTree(timestampBeforeOperation,
-                        file.FullPath, GetItemAsync(file.FullPath, fastGetFromCloud: true));
+                                             file.FullPath,
+                                             GetItemAsync(file.FullPath, fastGetFromCloud: true),
+                                             GetCacheEntryDefaultExpirePeriod(WebDavPath.Parent(file.FullPath)));
                     _entryCache.OnCreate(timestampBeforeOperation,
-                        destinationPath, GetItemAsync(destinationPath, fastGetFromCloud: true), file.FullPath);
+                                         destinationPath,
+                                         GetItemAsync(destinationPath, fastGetFromCloud: true),
+                                         file.FullPath,
+                                         GetCacheEntryDefaultExpirePeriod(WebDavPath.Parent(destinationPath)));
 
                     return moveRes;
                 }
@@ -1204,7 +1255,10 @@ public partial class Cloud : IDisposable
             if (!res.IsSuccess)
                 return false;
 
-            _entryCache.OnRemoveTree(timestamp, fullPath, GetItemAsync(fullPath, fastGetFromCloud: true));
+            _entryCache.OnRemoveTree(timestamp,
+                                     fullPath,
+                                     GetItemAsync(fullPath, fastGetFromCloud: true),
+                                     GetCacheEntryDefaultExpirePeriod(WebDavPath.Parent(fullPath)));
         }
         finally
         {
@@ -1289,7 +1343,10 @@ public partial class Cloud : IDisposable
                 return false;
 
             _entryCache.OnCreate(timestampBeforeOperation,
-                fullPath, GetItemAsync(fullPath, fastGetFromCloud: true), null);
+                                 fullPath,
+                                 GetItemAsync(fullPath, fastGetFromCloud: true),
+                                 null,
+                                 GetCacheEntryDefaultExpirePeriod(WebDavPath.Parent(fullPath)));
         }
         finally
         {
@@ -1319,7 +1376,10 @@ public partial class Cloud : IDisposable
                 return res;
 
             _entryCache.OnCreate(timestampBeforeOperation,
-                toPath, GetItemAsync(toPath, fastGetFromCloud: true), null);
+                                 toPath,
+                                 GetItemAsync(toPath, fastGetFromCloud: true),
+                                 null,
+                                 GetCacheEntryDefaultExpirePeriod(toPath));
 
             return res;
         }
@@ -1371,7 +1431,11 @@ public partial class Cloud : IDisposable
 
     public void OnAfterUpload(string path, DateTime timestampBeforeOperation)
     {
-        _entryCache.OnCreate(timestampBeforeOperation, path, GetItemAsync(path, fastGetFromCloud: true), null);
+        _entryCache.OnCreate(timestampBeforeOperation,
+                             path,
+                             GetItemAsync(path, fastGetFromCloud: true),
+                             null,
+                             GetCacheEntryDefaultExpirePeriod(WebDavPath.Parent(path)));
         _entryCache.UnregisterOperation(path);
     }
 
@@ -1476,7 +1540,11 @@ public partial class Cloud : IDisposable
         if (res)
         {
             LinkManager.Save();
-            _entryCache.OnCreate(timestampBeforeOperation, path, GetItemAsync(path, fastGetFromCloud: true), null);
+            _entryCache.OnCreate(timestampBeforeOperation,
+                                 path,
+                                 GetItemAsync(path, fastGetFromCloud: true),
+                                 null,
+                                 GetCacheEntryDefaultExpirePeriod(WebDavPath.Parent(path)));
         }
         return res;
     }
@@ -1512,7 +1580,11 @@ public partial class Cloud : IDisposable
             if (!res.Success)
                 return res;
 
-            _entryCache.OnCreate(timestampBeforeOperation, fullFilePath, GetItemAsync(fullFilePath, fastGetFromCloud: true), null);
+            _entryCache.OnCreate(timestampBeforeOperation,
+                                 fullFilePath,
+                                 GetItemAsync(fullFilePath, fastGetFromCloud: true),
+                                 null,
+                                 GetCacheEntryDefaultExpirePeriod(WebDavPath.Parent(fullFilePath)));
 
             return res;
         }
@@ -1546,7 +1618,11 @@ public partial class Cloud : IDisposable
 
             file.LastWriteTimeUtc = dateTime;
 
-            _entryCache.OnCreate(timestampBeforeOperation, file.FullPath, GetItemAsync(file.FullPath, fastGetFromCloud: true), null);
+            _entryCache.OnCreate(timestampBeforeOperation,
+                                 file.FullPath,
+                                 GetItemAsync(file.FullPath, fastGetFromCloud: true),
+                                 null,
+                                 GetCacheEntryDefaultExpirePeriod(WebDavPath.Parent(file.FullPath)));
 
             return true;
         }

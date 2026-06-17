@@ -39,6 +39,9 @@ namespace YaR.Clouds.Console
         [Option("cache-listing-depth", Default = 1, HelpText = "Depth of folders listings, always equals 1 when cache-listing>0")]
         public int CacheListingDepth { get; set; }
 
+        [Option("cache-listing-shared", Default = -1, HelpText = "Timeout of in-memory cache of cloud names of shared files and folders, sec")]
+        public int CacheListingSharedSec { get; set; }
+
         [Option("use-deduplicate", Required = false, Default = false,
             HelpText = "Use cloud deduplicate feature to minimize traffic")]
         public bool UseDeduplicate { get; set; }

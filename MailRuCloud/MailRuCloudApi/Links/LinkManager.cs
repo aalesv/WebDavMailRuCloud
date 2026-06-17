@@ -30,11 +30,28 @@ public class LinkManager
     private readonly SemaphoreSlim _locker;
 
 
+    private TimeSpan GetCacheEntryDefaultExpirePeriod(IEntry entry)
+    {
+        TimeSpan res = TimeSpan.FromSeconds(1);
+        if (entry is not null)
+        {
+            res = entry.IsShared ?
+                    TimeSpan.FromSeconds(_cloud.Settings.CacheListingSharedSec)
+                  : TimeSpan.FromSeconds(_cloud.Settings.CacheListingSec);
+        }
+        return res;
+    }
+
+    private TimeSpan GetCacheEntryDefaultExpirePeriod(string path)
+    {
+        return GetCacheEntryDefaultExpirePeriod(_linkCache.Get(path).Item1);
+    }
+
     public LinkManager(Cloud cloud)
     {
         _locker = new SemaphoreSlim(1);
         _cloud = cloud;
-        _linkCache = new EntryCache(TimeSpan.FromSeconds(60), null, 0);
+        _linkCache = new EntryCache(null, 0);
         //{
         //    Полагаемся на стандартно заданное время очистки
         //    CleanUpPeriod = TimeSpan.FromMinutes(5)
@@ -169,7 +186,9 @@ public class LinkManager
             return false;
 
         _itemList.Items.Remove(z);
-        _linkCache.OnRemoveTree(DateTime.MaxValue, path, null);
+        _linkCache.OnRemoveTree(DateTime.MaxValue,
+                                path, null,
+                                GetCacheEntryDefaultExpirePeriod(path));
 
         if (doSave)
             Save();
@@ -296,7 +315,7 @@ public class LinkManager
         if (doResolveType)
             await ResolveLink(link);
 
-        _linkCache.Add(link);
+        _linkCache.Add(link, GetCacheEntryDefaultExpirePeriod(link));
         return link;
     }
 

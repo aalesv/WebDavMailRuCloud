@@ -47,10 +47,6 @@ public class EntryCache : IDisposable
     // По умолчанию очистка кеша от устаревших записей производится каждые 30 секунд
     private readonly TimeSpan _cleanUpPeriod = TimeSpan.FromSeconds(30);
 
-    private readonly TimeSpan _expirePeriod;
-
-    public bool IsCacheEnabled { get; private set; }
-
     private readonly System.Timers.Timer _cleanTimer;
 
     private readonly ConcurrentDictionary<string /* full path */, CacheItem> _root =
@@ -84,6 +80,11 @@ public class EntryCache : IDisposable
         /// Отметка о времени размещения в кеше.
         /// </summary>
         public DateTime CreationTime { get; set; }
+
+        /// <summary>
+        /// Время жизни записи.
+        /// </summary>
+        public TimeSpan ExpirePeriod { get; set; }
 
         /// <summary>
         /// Entry - файл, папка или link в кеше, если не null.
@@ -132,49 +133,43 @@ public class EntryCache : IDisposable
         public int Value;
     }
 
-    public EntryCache(TimeSpan expirePeriod, CheckOperations activeOperationsAsync, int detectActivityInterval)
+    public EntryCache(CheckOperations activeOperationsAsync, int detectActivityInterval)
     {
-        _expirePeriod = expirePeriod;
-        IsCacheEnabled = Math.Abs(_expirePeriod.TotalMilliseconds) > 0.01;
-
         _lastComparedInfo = null;
         _activeOperationsAsync = activeOperationsAsync;
         _checkActiveOperationsTimer = null;
         _cleanTimer = null;
 
-        if (IsCacheEnabled)
+        _cleanTimer = new System.Timers.Timer()
         {
-            _cleanTimer = new System.Timers.Timer()
+            Interval = _cleanUpPeriod.TotalMilliseconds,
+            Enabled = true,
+            AutoReset = true
+        };
+        _cleanTimer.Elapsed += RemoveExpired;
+
+        if (_activeOperationsAsync is not null && detectActivityInterval > 0)
+        {
+            if (detectActivityInterval < 4)
+                detectActivityInterval = 4;
+            if (detectActivityInterval > 60)
+                detectActivityInterval = 60;
+
+            // Проверка активных операций на сервере и наличия внешних изменений в облаке мимо сервиса
+            TimeSpan checkPeriod = TimeSpan.FromSeconds(detectActivityInterval);
+
+            // Для инициализации коллекции счетчиков, обращение к серверу за актуальными значениями
+            Task.Run(() => CheckActiveOpsAsync());
+
+            // Если кеш достаточно длительный, делаются регулярные
+            // проверки на изменения в облаке
+            _checkActiveOperationsTimer = new System.Timers.Timer()
             {
-                Interval = _cleanUpPeriod.TotalMilliseconds,
+                Interval = checkPeriod.TotalMilliseconds,
                 Enabled = true,
                 AutoReset = true
             };
-            _cleanTimer.Elapsed += RemoveExpired;
-
-            if (_activeOperationsAsync is not null && expirePeriod.TotalSeconds >= 30 && detectActivityInterval > 0)
-            {
-                if (detectActivityInterval < 4)
-                    detectActivityInterval = 4;
-                if (detectActivityInterval > 60)
-                    detectActivityInterval = 60;
-
-                // Проверка активных операций на сервере и наличия внешних изменений в облаке мимо сервиса
-                TimeSpan checkPeriod = TimeSpan.FromSeconds(detectActivityInterval);
-
-                // Для инициализации коллекции счетчиков, обращение к серверу за актуальными значениями
-                Task.Run(() => CheckActiveOpsAsync());
-
-                // Если кеш достаточно длительный, делаются регулярные
-                // проверки на изменения в облаке
-                _checkActiveOperationsTimer = new System.Timers.Timer()
-                {
-                    Interval = checkPeriod.TotalMilliseconds,
-                    Enabled = true,
-                    AutoReset = true
-                };
-                _checkActiveOperationsTimer.Elapsed += CheckActiveOpsAsync;
-            }
+            _checkActiveOperationsTimer.Elapsed += CheckActiveOpsAsync;
         }
     }
 
@@ -243,11 +238,11 @@ public class EntryCache : IDisposable
 
         var watch = Stopwatch.StartNew();
 
-        DateTime threshold = DateTime.Now - _expirePeriod;
         int removedCount = 0;
         int partiallyExpiredCount = 0;
         foreach (var entry in _root)
         {
+            DateTime threshold = DateTime.Now - entry.Value.ExpirePeriod;
             _rootLocker.LockedAction(() =>
             {
                 if (entry.Value.CreationTime <= threshold &&
@@ -282,9 +277,6 @@ public class EntryCache : IDisposable
 
     public void RegisterOperation(string path, CounterOperation operation)
     {
-        if (!IsCacheEnabled)
-            return;
-
         // Регистрация пути файла или папки, над которым производится манипуляция
         _operationLocker.LockedAction(() =>
         {
@@ -301,7 +293,7 @@ public class EntryCache : IDisposable
         });
 
         // Увеличение счетчика, соответствующего операции
-        if (operation != CounterOperation.None && IsCacheEnabled && !_root.IsEmpty)
+        if (operation != CounterOperation.None && !_root.IsEmpty)
         {
             _lastComparedInfoLocker.LockedAction(() => _lastComparedInfo?.JournalCounters.Increment(operation));
         }
@@ -309,9 +301,6 @@ public class EntryCache : IDisposable
 
     public void UnregisterOperation(string path)
     {
-        if (!IsCacheEnabled)
-            return;
-
         _operationLocker.LockedAction(() =>
         {
             if (_registeredOperationPath.TryGetValue(path, out var counter) &&
@@ -331,7 +320,7 @@ public class EntryCache : IDisposable
 
     private async void CheckActiveOpsAsync()
     {
-        if (_disposedValue || !IsCacheEnabled || _activeOperationsAsync is null)
+        if (_disposedValue || _activeOperationsAsync is null)
             return;
 
         if (_root.IsEmpty)
@@ -576,9 +565,6 @@ public class EntryCache : IDisposable
 
     public (IEntry, GetState) Get(string fullPath)
     {
-        if (!IsCacheEnabled)
-            return (default, GetState.Unknown);
-
         IEntry result = default;
 
         _rootLocker.Wait();
@@ -610,7 +596,7 @@ public class EntryCache : IDisposable
                 return (default, GetState.NotExists);
             }
 
-            DateTime threshold = DateTime.Now - _expirePeriod;
+            DateTime threshold = DateTime.Now - cachedEntry.ExpirePeriod;
             if (cachedEntry.CreationTime <= threshold)
             {
                 Logger.Debug($"Cache expired: {fullPath}");
@@ -663,39 +649,39 @@ public class EntryCache : IDisposable
         return (result, GetState.Entry);
     }
 
-    public void Add(IEntry entry)
+    public void Add(IEntry entry, TimeSpan expirePeriod)
     {
-        if (!IsCacheEnabled)
+        if (Math.Abs(expirePeriod.TotalMilliseconds) < 1)
             return;
 
-        AddInternal(entry);
+        AddInternal(entry, expirePeriod);
     }
 
-    private void AddInternal(IEntry entry)
+    private void AddInternal(IEntry entry, TimeSpan expirePeriod)
     {
         // Параметр со временем нужен для того, чтобы все
         // добавляемые в кеш элементы ровно в одно и то же время
         // становились устаревшими.
         if (entry is Link link)
-            Add(link, DateTime.Now);
+            AddInternal(link, DateTime.Now, expirePeriod);
         else
         if (entry is File file)
-            AddInternal(file, DateTime.Now);
+            AddInternal(file, DateTime.Now, expirePeriod);
         else
         if (entry is Folder folder)
         {
             if (folder.IsChildrenLoaded)
             {
-                _rootLocker.LockedAction(() => AddWithChildren(folder, DateTime.Now));
+                _rootLocker.LockedAction(() => AddWithChildren(folder, DateTime.Now, expirePeriod));
             }
             else
             {
-                AddOne(folder, DateTime.Now);
+                AddOne(folder, DateTime.Now, expirePeriod);
             }
         }
     }
 
-    private void AddInternal(File file, DateTime creationTime)
+    private void AddInternal(File file, DateTime creationTime, TimeSpan expirePeriod)
     {
         if (file.Attributes.HasFlag(System.IO.FileAttributes.Offline))
         {
@@ -709,25 +695,27 @@ public class EntryCache : IDisposable
             {
                 Entry = file.New(fullPath),
                 AllDescendantsInCache = true,
-                CreationTime = creationTime
+                CreationTime = creationTime,
+                ExpirePeriod = expirePeriod,
             };
             _root.AddOrUpdate(fullPath, cachedItem, (_, _) => cachedItem);
         }
     }
 
-    private void Add(Link link, DateTime creationTime)
+    private void AddInternal(Link link, DateTime creationTime, TimeSpan expirePeriod)
     {
         string fullPath = link.FullPath;
         var cachedItem = new CacheItem()
         {
             Entry = link,
             AllDescendantsInCache = true,
-            CreationTime = creationTime
+            CreationTime = creationTime,
+            ExpirePeriod = expirePeriod
         };
         _root.AddOrUpdate(fullPath, cachedItem, (_, _) => cachedItem);
     }
 
-    private CacheItem AddOne(Folder folder, DateTime creationTime)
+    private CacheItem AddOne(Folder folder, DateTime creationTime, TimeSpan expirePeriod)
     {
         string fullPath = folder.FullPath;
 
@@ -749,7 +737,8 @@ public class EntryCache : IDisposable
                 // этот список только носитель данных при выгрузке с сервера.
                 Entry = folder.New(fullPath),
                 AllDescendantsInCache = false,
-                CreationTime = creationTime
+                CreationTime = creationTime,
+                ExpirePeriod = expirePeriod
             };
             _root.AddOrUpdate(fullPath, cachedItem,
                 (key, value) =>
@@ -770,7 +759,7 @@ public class EntryCache : IDisposable
         }
     }
 
-    private void AddWithChildren(Folder folder, DateTime creationTime)
+    private void AddWithChildren(Folder folder, DateTime creationTime, TimeSpan expirePeriod)
     {
         if (folder.Attributes.HasFlag(System.IO.FileAttributes.Offline))
         {
@@ -782,12 +771,12 @@ public class EntryCache : IDisposable
             foreach (var child in folder.Descendants)
             {
                 if (child is File file)
-                    AddInternal(file, creationTime);
+                    AddInternal(file, creationTime, expirePeriod);
                 else
                 if (child is Folder fld)
-                    AddOne(fld, creationTime);
+                    AddOne(fld, creationTime, expirePeriod);
             }
-            CacheItem cachedItem = AddOne(folder, creationTime);
+            CacheItem cachedItem = AddOne(folder, creationTime, expirePeriod);
             cachedItem.AllDescendantsInCache = true;
             /*
              * Внимание! У добавляемого в кеш folder список Descendants всегда пустой!
@@ -798,11 +787,9 @@ public class EntryCache : IDisposable
     }
 
     public void OnCreate(DateTime operationStartTimestamp,
-        string createdItemFullPath, Task<IEntry> createdEntryTask, string ignoreItemFullPath)
+        string createdItemFullPath, Task<IEntry> createdEntryTask, string ignoreItemFullPath,
+        TimeSpan expirePeriod)
     {
-        if (!IsCacheEnabled)
-            return;
-
         IEntry createdEntry = createdEntryTask?.Result;
 
         if (createdEntry is null)
@@ -826,7 +813,7 @@ public class EntryCache : IDisposable
                 {
                     // Проверка чтобы не добавлять в кэш файлы вида test.csv.wdmrc.001b, создаваемые в зашифрованных папках
                     if (file.ServiceInfo.CleanName == file.Name)
-                        AddInternal(file, DateTime.Now);
+                        AddInternal(file, DateTime.Now, expirePeriod);
                 }
                 else
                 if (createdEntry is Folder folder)
@@ -843,7 +830,7 @@ public class EntryCache : IDisposable
                      * без потомков, что автоматически приводит к игнорированию кеша.
                      */
                     folder.IsChildrenLoaded = folder.Descendants.Count == 0;
-                    AddWithChildren(folder, DateTime.Now);
+                    AddWithChildren(folder, DateTime.Now, expirePeriod);
                 }
                 // После добавления или обновления элемента надо обновить родителя,
                 // если у него AllDescendantsInCache=true, иначе нет смысла
@@ -913,11 +900,8 @@ public class EntryCache : IDisposable
         }
     }
 
-    public void OnRemoveTree(DateTime operationStartTimestamp, string removedItemFullPath, Task<IEntry> removedEntryTask)
+    public void OnRemoveTree(DateTime operationStartTimestamp, string removedItemFullPath, Task<IEntry> removedEntryTask, TimeSpan expirePeriod)
     {
-        if (!IsCacheEnabled)
-            return;
-
         IEntry removedEntry = removedEntryTask?.Result;
 
         if (removedEntry is not null)
@@ -998,7 +982,8 @@ public class EntryCache : IDisposable
                 {
                     Entry = null,
                     AllDescendantsInCache = true,
-                    CreationTime = DateTime.Now
+                    CreationTime = DateTime.Now,
+                    ExpirePeriod = expirePeriod
                 };
                 _root.TryAdd(removedItemFullPath, deletedItem);
             });
@@ -1007,9 +992,6 @@ public class EntryCache : IDisposable
 
     public void RemoveOne(string fullPath)
     {
-        if (!IsCacheEnabled)
-            return;
-
         _rootLocker.LockedAction(() =>
         {
             _root.TryRemove(fullPath, out _);
@@ -1024,9 +1006,6 @@ public class EntryCache : IDisposable
 
     public void RemoveTree(string fullPath)
     {
-        if (!IsCacheEnabled)
-            return;
-
         _rootLocker.LockedAction(() => RemoveTreeNoLock(fullPath));
     }
 
@@ -1050,9 +1029,6 @@ public class EntryCache : IDisposable
 
     public void Clear()
     {
-        if (!IsCacheEnabled)
-            return;
-
         _rootLocker.LockedAction(() => ClearNoLock());
     }
 
